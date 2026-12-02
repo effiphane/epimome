@@ -1,1 +1,1 @@
-2026-12-02T02:23:11.344866+08:00  cookie=检查失败（HTTPSConnectionPool(host='db.netkeiba.com', port=443): Read timed out. (read timeout=25)）
+2026-12-02T19:32:32.652031+08:00  cookie=有效（出马页可见 3 匹）
