@@ -1,0 +1,24 @@
+name: Read-only netkeiba checks
+on:
+  push:
+    branches: ['fix/scraper-diagnostics-20261226']
+    paths: ['.github/workflows/probe-netkeiba.yml', 'probe_netkeiba.py']
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install requests beautifulsoup4
+      - run: python -B -m unittest -q test_scraper_guard
+      - run: python -B probe_netkeiba.py
+        env:
+          NETKEIBA_COOKIE: ${{ secrets.NETKEIBA_COOKIE }}
