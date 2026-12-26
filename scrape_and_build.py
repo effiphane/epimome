@@ -42,16 +42,23 @@ def decode_page(r):
     return r.content.decode('utf-8', 'replace')
 
 
-def fetch(url):
+def fetch(url, *, context=None):
     headers = dict(HEADERS)
     if NETKEIBA_COOKIE:
         headers['Cookie'] = NETKEIBA_COOKIE
     for _ in range(3):
         try:
             r = requests.get(url, headers=headers, timeout=30)
+            if context:
+                print(f'{context} HTTP={r.status_code} bytes={len(r.content)} '
+                      f'redirects={len(r.history)}', flush=True)
             if r.status_code == 200:
                 return r
-        except Exception:
+            if r.status_code in (401, 403, 429):
+                return None
+        except Exception as exc:
+            if context:
+                print(f'{context} request_error={type(exc).__name__}', flush=True)
             time.sleep(2)
     return None
 
@@ -72,14 +79,16 @@ def check_cookie_status():
             r = requests.get(url, headers={**HEADERS, 'Cookie': NETKEIBA_COOKIE}, timeout=25)
             txt = decode_page(r)
             n = txt.count('EntryHorseList_HorseName')
-            if n > 2:
+            if r.status_code != 200:
+                status = f'无法判断（HTTP {r.status_code}）'
+            elif n > 2:
                 status = f'有效（出马页可见 {n} 匹）'
-            elif 'EntryHorseList_premium' in txt or n <= 2:
+            elif 'EntryHorseList_premium' in txt:
                 status = f'可能已过期（出马页只显示 {n} 匹，未登录状态每页只有 2 匹）'
             else:
                 status = f'无法判断（{n} 匹）'
         except Exception as e:
-            status = f'检查失败（{e}）'
+            status = f'检查失败（{type(e).__name__}）'
     label = f'{now.isoformat()}  cookie={status}'
     print(f'cookie 状态: {status}', flush=True)
     try:
@@ -90,19 +99,17 @@ def check_cookie_status():
     return status
 
 
-def fetch_thisweek(url):
-    """带登录 cookie 抓取（本周出马完整列表需要会员）"""
-    headers = dict(HEADERS)
-    if NETKEIBA_COOKIE:
-        headers['Cookie'] = NETKEIBA_COOKIE
-    for _ in range(3):
-        try:
-            r = requests.get(url, headers=headers, timeout=30)
-            if r.status_code == 200:
-                return r
-        except Exception:
-            time.sleep(2)
-    return None
+def page_flags(soup):
+    # 只输出结构信息，不记录 Cookie、响应正文或重定向 URL。
+    return (f'password_form={bool(soup.select_one("input[type=password]"))} '
+            f'premium={bool(soup.select_one(".EntryHorseList_premium"))}')
+
+
+def explicit_empty(soup):
+    # 只认可明确的无出赛提示；未知结构一律保留旧数据并报错。
+    messages = {'今週の出走馬はいません', '今週の出走馬はありません', '出走予定馬はいません'}
+    return (not soup.select_one('input[type=password], .EntryHorseList_premium')
+            and any(t.strip().rstrip('。') in messages for t in soup.stripped_strings))
 
 
 def scrape_list(sire_id, param='sire_id'):
@@ -114,13 +121,15 @@ def scrape_list(sire_id, param='sire_id'):
     page = 1
     while True:
         url = f'https://db.netkeiba.com/horse/list.html?{param}={sire_id}&range=all&page={page}'
-        r = fetch(url)
+        context = f'list {param}={sire_id} page={page}'
+        r = fetch(url, context=context)
         if not r:
-            break
+            raise RuntimeError(f'{context} 请求失败，拒绝使用不完整列表')
         soup = BeautifulSoup(decode_page(r), 'html.parser')
         table = soup.find('table', class_='horse_list_table')
         if not table:
-            break
+            raise RuntimeError(f'{context} 缺少 horse_list_table {page_flags(soup)}')
+        before = len(horses)
 
         for tr in table.find_all('tr')[1:]:
             cells = tr.find_all('td')
@@ -154,6 +163,10 @@ def scrape_list(sire_id, param='sire_id'):
                 'prize': cell_text(11),
             }
 
+        added = len(horses) - before
+        print(f'{context} table=1 added={added}', flush=True)
+        if not added:
+            raise RuntimeError(f'{context} 未解析出新记录，检查列结构和分页')
         max_pg = page
         for a in soup.find_all('a', href=True):
             m = re.search(r'page=(\d+)', a['href'])
@@ -885,9 +898,11 @@ def scrape_thisweek():
     for sire, sire_id in SIRES.items():
         for rtype, region in (('1', '中央'), ('2', '地方')):
             url = f'https://db.netkeiba.com/sire/thisweek/{sire_id}/?type={rtype}'
-            r = fetch_thisweek(url)
+            context = f'thisweek sire={sire_id} type={rtype}'
+            r = fetch(url, context=context)
             if not r:
-                continue
+                raise RuntimeError(f'{context} 请求失败，保留旧数据')
+            before = len(runners)
             soup = BeautifulSoup(decode_page(r), 'html.parser')
             for block in soup.find_all('section', class_='EntryHorseList_Block'):
                 day_el = block.find('h3', class_='EntryHorseList_Day')
@@ -938,13 +953,22 @@ def scrape_thisweek():
                             'num': num or entries.get(name, ''),
                             'sire': sire, 'region': region,
                         })
+            added = len(runners) - before
+            print(f'{context} parsed={added} {page_flags(soup)}', flush=True)
+            if not added and not explicit_empty(soup):
+                raise RuntimeError(f'{context} 未识别出赛列表，保留旧数据')
+    if not runners:  # 所有页面都明确提示无出赛
+        return []
     # 按日期 + 开赛时间排序（无时间的排在当天最后）
     def _date_key(r):
         m = re.search(r'(\d{1,2})月(\d{1,2})日', r.get('date', ''))
         return (int(m.group(1)), int(m.group(2))) if m else (99, 99)
 
     runners.sort(key=lambda r: (_date_key(r), r.get('time') or '99:99'))
-    return filter_false_runners(runners)
+    valid = filter_false_runners(runners)
+    if len(valid) < MIN_THISWEEK:
+        raise RuntimeError(f'出赛记录不足（{len(valid)} < {MIN_THISWEEK}），保留旧数据')
+    return valid
 
 
 def load_thisweek():
@@ -1593,7 +1617,7 @@ def main():
         except Exception as e:
             print(f'出赛表图片生成失败（不影响数据）：{e}', flush=True)
     else:
-        print(f'本周出赛抓取异常（{len(tw)} 条），保留旧数据', flush=True)
+        print('所有页面明确无出赛，保留旧数据', flush=True)
 
 
 if __name__ == '__main__':
